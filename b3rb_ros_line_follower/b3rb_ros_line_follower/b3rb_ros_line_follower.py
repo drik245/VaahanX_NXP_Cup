@@ -178,10 +178,13 @@ class LineFollower(Node):
         speed = 0.18
 
         if message.vector_count == 0:
-            # No lines visible — slow down, but keep the last steering correction
-            self.target_speed = 0.10
+            # No lines visible — slow down and gently straighten out so we don't veer off the track
+            # DO NOT return early here, otherwise we skip LIDAR obstacle avoidance!
             self.target_single_line_distance = None
-            return
+            turn = 0.0
+            self._lost_lane = True
+        else:
+            self._lost_lane = False
 
         if message.vector_count >= 2:
             self.target_single_line_distance = None
@@ -293,6 +296,10 @@ class LineFollower(Node):
         min_speed = 0.15
         speed_penalty = abs(self.target_turn) * 0.60
         self.target_speed = float(max(base_speed - speed_penalty, min_speed))
+        
+        # Slow down significantly if we lost the lane
+        if getattr(self, '_lost_lane', False):
+            self.target_speed = 0.10
 
         # --- Slow down near buildings so camera can scan QR codes ---
         if self.building_nearby:
