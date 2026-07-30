@@ -105,6 +105,7 @@ class LineFollower(Node):
         self.target_speed = 0.15
         self.target_turn = 0.0
         self.prev_error = 0.0
+        self.target_single_line_distance = None
 
         # State variables (You can add your own state flags / state machines here)
         self.obstacle_in_front = False
@@ -179,20 +180,15 @@ class LineFollower(Node):
         if message.vector_count == 0:
             # No lines visible — slow down, but keep the last steering correction
             self.target_speed = 0.10
+            self.target_single_line_distance = None
             return
 
         if message.vector_count >= 2:
+            self.target_single_line_distance = None
+            
             left_x = message.vector_1[1].x
             right_x = message.vector_2[1].x
 
-            # Calculate heading error (average angle)
-            # -dy is used because y=0 is at the top (forward in real world)
-            dx1 = message.vector_1[0].x - message.vector_1[1].x
-            dy1 = message.vector_1[0].y - message.vector_1[1].y
-            dx2 = message.vector_2[0].x - message.vector_2[1].x
-            dy2 = message.vector_2[0].y - message.vector_2[1].y
-            
-            angle1 = math.atan2(dx1, -dy1)
             # Calculate heading error (average angle)
             # -dy is used because y=0 is at the top (forward in real world)
             dx1 = message.vector_1[0].x - message.vector_1[1].x
@@ -239,15 +235,18 @@ class LineFollower(Node):
             dy1 = message.vector_1[0].y - message.vector_1[1].y
             heading_error = math.atan2(dx1, -dy1)
 
-            # In our IPM warp, track width is ~50% of the image width.
-            track_half_width = width * 0.25
-
             if line_x < half_width:
                 # Visible line is the left line
-                estimated_center = line_x + track_half_width
+                current_distance = half_width - line_x
+                if self.target_single_line_distance is None:
+                    self.target_single_line_distance = current_distance
+                estimated_center = line_x + self.target_single_line_distance
             else:
                 # Visible line is the right line
-                estimated_center = line_x - track_half_width
+                current_distance = line_x - half_width
+                if self.target_single_line_distance is None:
+                    self.target_single_line_distance = current_distance
+                estimated_center = line_x - self.target_single_line_distance
             
             raw_cte = (estimated_center - half_width) / half_width
             
