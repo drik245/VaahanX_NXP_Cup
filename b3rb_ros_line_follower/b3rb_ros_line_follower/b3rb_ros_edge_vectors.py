@@ -147,9 +147,9 @@ class EdgeVectorsPublisher(Node):
         blurred = cv2.GaussianBlur(image, (5, 5), 0)
         hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
 
-        # 2. Binary Thresholding
+        # 2. Binary Thresholding for PURE BLACK
         lower_black = np.array([0, 0, 0])
-        upper_black = np.array([180, 255, 40])
+        upper_black = np.array([180, 255, 15])  # Lowered V from 40 to 15 for pure black
         thresh = cv2.inRange(hsv, lower_black, upper_black)
 
         # 3. Inverse Perspective Mapping (Birds-Eye View)

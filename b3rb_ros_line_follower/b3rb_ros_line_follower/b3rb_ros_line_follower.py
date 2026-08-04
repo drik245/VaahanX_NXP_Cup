@@ -338,48 +338,113 @@ class LineFollower(Node):
         """Receives LIDAR range measurements, detects obstacles directly in front, and checks if building is nearby."""
         num_readings = len(message.ranges)
         if num_readings > 0:
-            # 60-degree front cone (±30 degrees from center).
-            # This width is perfectly calibrated to scan the entire 1-meter lane at 0.75m distance 
-            # without spilling outside the track and triggering on street lights.
-            start_idx = int(num_readings * 15/36)
-            end_idx = int(num_readings * 21/36)
-            front_sector = message.ranges[start_idx:end_idx]
-            valid_ranges = [r for r in front_sector if r > 0.05 and not math.isinf(r) and not math.isnan(r)]
-            
+            if not hasattr(self, 'obstacle_timeout'):
+                self.obstacle_timeout = 0
+                
             prev_obstacle = self.obstacle_in_front
-            self.obstacle_in_front = False
             
-            if valid_ranges:
-                min_dist = min(valid_ranges)
-                
-                # Determine which side the obstacle is on to dodge away from it
-                min_idx = front_sector.index(min_dist) + start_idx
-                mid_idx = num_readings / 2.0
-                
-                # LIDAR scans CCW: index < 50% is the RIGHT side of the buggy. 
-                if min_idx < mid_idx:
-                    # Obstacle is on the Right -> Dodge Left
-                    self.evasion_turn = 0.60
+            # Widen the front cone to 120 degrees (+/- 60 degrees) for Follow the Gap
+            # This gives peripheral vision to find escape corridors.
+            start_idx = int(num_readings * 12/36)
+            end_idx = int(num_readings * 24/36)
+            front_sector = list(message.ranges[start_idx:end_idx])
+            
+            # Preprocess: Clean up invalid data and cap at a max range
+            max_range = 3.0
+            proc_ranges = []
+            for r in front_sector:
+                if r < 0.05 or math.isinf(r) or math.isnan(r):
+                    proc_ranges.append(0.0) # Invalid/too close
+                elif r > max_range:
+                    proc_ranges.append(max_range)
                 else:
-                    # Obstacle is on the Left -> Dodge Right
-                    self.evasion_turn = -0.60
+                    proc_ranges.append(r)
+            
+            # Find closest valid point
+            valid_dists = [r for r in proc_ranges if r > 0.0]
+            if valid_dists:
+                min_dist = min(valid_dists)
+                min_idx = proc_ranges.index(min_dist)
                 
-                # Emergency Reverse: way too close, must back up
-                if min_dist < 0.25:
+                # Normal avoidance threshold is 0.75m
+                if min_dist < 0.75:
+                    self.obstacle_in_front = True
+                    
+                    # Emergency Reverse: way too close, must back up
+                    if min_dist < 0.25:
+                        if not getattr(self, 'emergency_stop', False):
+                            self.get_logger().warn(f"EMERGENCY! Obstacle at {min_dist:.2f}m. Reversing!")
+                        self.emergency_stop = True
+                        self.obstacle_timeout = 15
+                    elif min_dist > 0.60:
+                        self.emergency_stop = False
+
                     if not getattr(self, 'emergency_stop', False):
-                        self.get_logger().warn(f"EMERGENCY! Obstacle at {min_dist:.2f}m. Reversing!")
-                    self.emergency_stop = True
-                    self.obstacle_in_front = True
-                elif min_dist > 0.60:
-                    # Only clear emergency once we've backed up well away (big hysteresis gap)
+                        if not prev_obstacle:
+                            self.get_logger().warn(f"Obstacle at {min_dist:.2f}m! Follow the Gap engaged.")
+                        self.obstacle_timeout = 15  # Commit to dodging for 1.5s
+                        
+                        # --- FOLLOW THE GAP (FTG) ALGORITHM ---
+                        deg_per_idx = 360.0 / num_readings
+                        
+                        # 1. Safety Bubble: Set everything within a safe radius to 0
+                        # 0.30m is the physical safety radius (half buggy width + margin)
+                        bubble_radius_deg = math.degrees(math.atan2(0.30, min_dist))
+                        bubble_radius = int(bubble_radius_deg / deg_per_idx)
+                        
+                        start_bubble = max(0, min_idx - bubble_radius)
+                        end_bubble = min(len(proc_ranges), min_idx + bubble_radius + 1)
+                        for i in range(start_bubble, end_bubble):
+                            proc_ranges[i] = 0.0
+                            
+                        # 2. Find Max Gap (longest consecutive non-zero elements)
+                        max_gap_start, max_gap_len = -1, 0
+                        curr_start, curr_len = -1, 0
+                        
+                        for i in range(len(proc_ranges)):
+                            if proc_ranges[i] > 0.0:
+                                if curr_len == 0:
+                                    curr_start = i
+                                curr_len += 1
+                            else:
+                                if curr_len > max_gap_len:
+                                    max_gap_len, max_gap_start = curr_len, curr_start
+                                curr_len = 0
+                                
+                        if curr_len > max_gap_len:
+                            max_gap_len, max_gap_start = curr_len, curr_start
+                            
+                        # 3. Find Best Point & Actuate
+                        if max_gap_len > 0:
+                            # Aim for the center of the largest gap
+                            best_idx = max_gap_start + max_gap_len // 2
+                            mid_idx = len(proc_ranges) / 2.0
+                            
+                            # Convert index offset to steering angle
+                            angle_deg = (best_idx - mid_idx) * deg_per_idx
+                            
+                            # Map +/- 60 degrees to +/- 1.0 steering
+                            target_evasion_turn = angle_deg / 60.0
+                            
+                            # Boost turn aggressively if obstacle is very close
+                            scale = 1.0 + (0.75 - min_dist) * 1.5
+                            
+                            self.evasion_turn = max(-1.0, min(1.0, target_evasion_turn * scale))
+                        else:
+                            # Completely blocked! Default to spinning away from the closest point
+                            self.evasion_turn = 1.0 if min_idx < len(proc_ranges)/2 else -1.0
+                            
+                else:
                     self.emergency_stop = False
-                
-                # Normal avoidance: dodge obstacles safely (0.75m is perfect balance to avoid outside objects on curves)
-                if min_dist < 0.75 and not getattr(self, 'emergency_stop', False):
-                    if not prev_obstacle:
-                        self.get_logger().warn(f"Obstacle detected at {min_dist:.2f}m! Dodging early.")
-                    self.obstacle_in_front = True
+            
+            # If no obstacle is in the front cone, but we are currently dodging, keep dodging!
+            if self.obstacle_timeout > 0:
+                self.obstacle_timeout -= 1
+                self.obstacle_in_front = True
             else:
+                self.obstacle_in_front = False
+            
+            if not valid_dists:
                 self.emergency_stop = False
 
             # Check side sectors (~90 deg Left and ~270 deg Right) for building proximity
