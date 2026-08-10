@@ -90,49 +90,80 @@ class EdgeVectorsPublisher(Node):
 
     def compute_vectors_from_image(self, image, thresh):
         """
-        Analyzes the top-down binary threshold image and extracts lane vectors.
+        Analyzes the top-down binary threshold image using a Sliding Window Search.
         """
-        # Find contours around black edge stripes detected in the binary threshold image.
-        contours = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+        img_h, img_w = thresh.shape[:2]
+        
+        # 1. Histogram from bottom third (closest to buggy, most reliable)
+        bottom_third = thresh[img_h * 2 // 3:, :]
+        histogram = np.sum(bottom_third, axis=0)
+        midpoint = img_w // 2
+        
+        leftx_current = np.argmax(histogram[:midpoint]) if np.max(histogram[:midpoint]) > 20 else -1
+        rightx_current = (np.argmax(histogram[midpoint:]) + midpoint) if np.max(histogram[midpoint:]) > 20 else -1
+
+        # Sliding Window Hyperparameters
+        nwindows = 12
+        margin = 40
+        minpix = 5
+        window_height = img_h // nwindows
+
+        # Identify x and y positions of all nonzero pixels in the image
+        nonzero = thresh.nonzero()
+        nonzeroy = np.array(nonzero[0])
+        nonzerox = np.array(nonzero[1])
+        
+        left_points = []
+        right_points = []
+
+        # Step through the windows one by one (bottom to top)
+        for window in range(nwindows):
+            win_y_low = img_h - (window + 1) * window_height
+            win_y_high = img_h - window * window_height
+            
+            # --- LEFT WINDOW ---
+            if leftx_current > 0:
+                win_xleft_low = max(0, leftx_current - margin)
+                win_xleft_high = min(img_w, leftx_current + margin)
+                
+                cv2.rectangle(image, (win_xleft_low, win_y_low), (win_xleft_high, win_y_high), (0, 255, 0), 2)
+                
+                good_left_inds = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) & 
+                                (nonzerox >= win_xleft_low) & (nonzerox < win_xleft_high)).nonzero()[0]
+                
+                if len(good_left_inds) > minpix:
+                    leftx_current = int(np.mean(nonzerox[good_left_inds]))
+                    left_points.append([leftx_current, (win_y_low + win_y_high) // 2])
+
+            # --- RIGHT WINDOW ---
+            if rightx_current > 0:
+                win_xright_low = max(0, rightx_current - margin)
+                win_xright_high = min(img_w, rightx_current + margin)
+                
+                cv2.rectangle(image, (win_xright_low, win_y_low), (win_xright_high, win_y_high), (0, 0, 255), 2) 
+                
+                good_right_inds = ((nonzeroy >= win_y_low) & (nonzeroy < win_y_high) & 
+                                (nonzerox >= win_xright_low) & (nonzerox < win_xright_high)).nonzero()[0]
+                
+                if len(good_right_inds) > minpix:
+                    rightx_current = int(np.mean(nonzerox[good_right_inds]))
+                    right_points.append([rightx_current, (win_y_low + win_y_high) // 2])
 
         vectors = []
-        for i in range(len(contours)):
-            coordinates = contours[i][:, 0, :]
-
-            # Get coordinates representing the boundaries of the contour
-            min_y_value = np.min(coordinates[:, 1])
-            max_y_value = np.max(coordinates[:, 1])
-
-            # Filter out tiny noise contours
-            if max_y_value - min_y_value < 15:
-                continue
-
-            min_y_coords = np.array(coordinates[coordinates[:, 1] == min_y_value])
-            max_y_coords = np.array(coordinates[coordinates[:, 1] == max_y_value])
-
-            min_y_coord = min_y_coords[0]
-            max_y_coord = max_y_coords[0]
-
-            # Calculate contour vector magnitude
-            magnitude = np.linalg.norm(min_y_coord - max_y_coord)
-            if (magnitude > VECTOR_MAGNITUDE_MINIMUM):
-                # Calculate distance from the buggy (bottom-center of the birds-eye view)
-                rover_point = [self.image_width / 2, self.image_height]
-                middle_point = (min_y_coord + max_y_coord) / 2
-                distance = np.linalg.norm(middle_point - rover_point)
-
-                # Correct point coordinates based on vector slope angle
-                angle = self.get_vector_angle_in_radians([min_y_coord, max_y_coord])
-                if angle > 0:
-                    min_y_coord[0] = np.max(min_y_coords[:, 0])
-                else:
-                    max_y_coord[0] = np.max(max_y_coords[:, 0])
-
-                # Store vectors with distance metadata for sorting
-                vectors.append([list(min_y_coord), list(max_y_coord), distance])
-
-            # Draw all detected raw vectors in blue on the debug image
-            cv2.line(image, tuple(min_y_coord), tuple(max_y_coord), BLUE_COLOR, 2)
+        rover_x = img_w / 2.0
+        rover_y = float(img_h)
+        
+        # Dynamic lookahead: use fewer windows if we have fewer valid points
+        for points, color in [(left_points, (0, 255, 255)), (right_points, (255, 0, 255))]:
+            if len(points) >= 2:
+                # Use up to window 4, but never more than what we have
+                lookahead_idx = min(4, len(points) - 1)
+                bottom_pt = points[0]
+                top_pt = points[lookahead_idx]
+                
+                dist = np.linalg.norm(np.array(bottom_pt) - np.array([rover_x, rover_y]))
+                vectors.append([top_pt, bottom_pt, dist])
+                cv2.line(image, tuple(bottom_pt), tuple(top_pt), color, 3)
 
         return vectors, image
 
@@ -147,9 +178,9 @@ class EdgeVectorsPublisher(Node):
         blurred = cv2.GaussianBlur(image, (5, 5), 0)
         hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
 
-        # 2. Binary Thresholding for PURE BLACK
+        # 2. Binary Thresholding
         lower_black = np.array([0, 0, 0])
-        upper_black = np.array([180, 255, 15])  # Lowered V from 40 to 15 for pure black
+        upper_black = np.array([180, 255, 40])
         thresh = cv2.inRange(hsv, lower_black, upper_black)
 
         # 3. Inverse Perspective Mapping (Birds-Eye View)

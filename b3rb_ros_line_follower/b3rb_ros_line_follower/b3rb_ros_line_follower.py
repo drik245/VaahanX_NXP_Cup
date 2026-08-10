@@ -105,7 +105,6 @@ class LineFollower(Node):
         self.target_speed = 0.15
         self.target_turn = 0.0
         self.prev_error = 0.0
-        self.target_single_line_distance = None
 
         # State variables (You can add your own state flags / state machines here)
         self.obstacle_in_front = False
@@ -178,20 +177,22 @@ class LineFollower(Node):
         speed = 0.18
 
         if message.vector_count == 0:
-            # No lines visible — slow down and gently straighten out so we don't veer off the track
-            # DO NOT return early here, otherwise we skip LIDAR obstacle avoidance!
-            self.target_single_line_distance = None
-            turn = 0.0
-            self._lost_lane = True
-        else:
-            self._lost_lane = False
+            # No lines visible — slow down, but keep the last steering correction
+            self.target_speed = 0.10
+            return
 
         if message.vector_count >= 2:
-            self.target_single_line_distance = None
-            
             left_x = message.vector_1[1].x
             right_x = message.vector_2[1].x
 
+            # Calculate heading error (average angle)
+            # -dy is used because y=0 is at the top (forward in real world)
+            dx1 = message.vector_1[0].x - message.vector_1[1].x
+            dy1 = message.vector_1[0].y - message.vector_1[1].y
+            dx2 = message.vector_2[0].x - message.vector_2[1].x
+            dy2 = message.vector_2[0].y - message.vector_2[1].y
+            
+            angle1 = math.atan2(dx1, -dy1)
             # Calculate heading error (average angle)
             # -dy is used because y=0 is at the top (forward in real world)
             dx1 = message.vector_1[0].x - message.vector_1[1].x
@@ -222,7 +223,7 @@ class LineFollower(Node):
             if abs(cte) > DEADZONE or abs(heading_error) > 0.05:
                 # Aggressive PD gains for tight hairpins and S-curves
                 K_cte = 0.90
-                K_he = 0.60
+                K_he = 1.20  # Boosted HE gain to fully utilize the Sliding Window curve angles
                 Kd = 0.40
                 
                 # steering: turn right (negative) if CTE is positive or HE is positive
@@ -238,18 +239,15 @@ class LineFollower(Node):
             dy1 = message.vector_1[0].y - message.vector_1[1].y
             heading_error = math.atan2(dx1, -dy1)
 
+            # In our IPM warp, track width is ~50% of the image width.
+            track_half_width = width * 0.25
+
             if line_x < half_width:
                 # Visible line is the left line
-                current_distance = half_width - line_x
-                if self.target_single_line_distance is None:
-                    self.target_single_line_distance = current_distance
-                estimated_center = line_x + self.target_single_line_distance
+                estimated_center = line_x + track_half_width
             else:
                 # Visible line is the right line
-                current_distance = line_x - half_width
-                if self.target_single_line_distance is None:
-                    self.target_single_line_distance = current_distance
-                estimated_center = line_x - self.target_single_line_distance
+                estimated_center = line_x - track_half_width
             
             raw_cte = (estimated_center - half_width) / half_width
             
@@ -291,15 +289,11 @@ class LineFollower(Node):
             elif self.active_sign == 'Right':
                 self.target_turn = float(max(min(self.target_turn - 0.65, TURN_MAX), TURN_MIN))
 
-        # Dynamic Speed Scaling: fast straightaway speed (0.34), but quick braking down to 0.15 on tight curves
+        # Dynamic Speed Scaling: fast straightaway speed (0.34), but quick braking down to 0.10 on tight hairpins
         base_speed = 0.34
-        min_speed = 0.15
-        speed_penalty = abs(self.target_turn) * 0.60
+        min_speed = 0.10
+        speed_penalty = abs(self.target_turn) * 0.85
         self.target_speed = float(max(base_speed - speed_penalty, min_speed))
-        
-        # Slow down significantly if we lost the lane
-        if getattr(self, '_lost_lane', False):
-            self.target_speed = 0.10
 
         # --- Slow down near buildings so camera can scan QR codes ---
         if self.building_nearby:
@@ -438,7 +432,7 @@ class LineFollower(Node):
                     self.emergency_stop = False
             
             # If no obstacle is in the front cone, but we are currently dodging, keep dodging!
-            if self.obstacle_timeout > 0:
+            if getattr(self, 'obstacle_timeout', 0) > 0:
                 self.obstacle_timeout -= 1
                 self.obstacle_in_front = True
             else:
