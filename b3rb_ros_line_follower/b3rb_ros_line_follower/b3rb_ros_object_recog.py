@@ -97,11 +97,19 @@ class ObjectRecognizer(Node):
 
         self._frame_count = 0
 
+        # --- Sign detection voting buffer (mitigates Left↔Right confusion) ---
+        self._sign_vote_buffer = []
+        self._sign_vote_size = 2  # Require 2 consistent readings before publishing
+
         self.get_logger().info("Object Recognizer Node started. Waiting for images...")
 
     def camera_image_callback(self, message):
         """Processes incoming camera frames to classify traffic signs."""
         self._frame_count += 1
+
+        # Frame skipping: run YOLO every 3rd frame for performance
+        if self._frame_count % 3 != 0:
+            return
         
         # Convert compressed image message to OpenCV format
         np_arr = np.frombuffer(message.data, np.uint8)
@@ -128,9 +136,15 @@ class ObjectRecognizer(Node):
         """
         Classify traffic sign boards using trained YOLOv8 model.
         
-        Each sign board shows 6 columns: A B C X Y Z, each with an arrow underneath.
-        The YOLO model detects individual bounding boxes for each letter and arrow.
-        We pair them by x-coordinate proximity (letter + arrow in the same column).
+        Sign board layout (from Gazebo):
+        ┌─────┬─────┬─────┬─────┬─────┬─────┐
+        │  A  │  B  │  C  │  X  │  Y  │  Z  │  ← Letters (top row)
+        │  ←  │  ←  │  ↑  │  ↑  │  →  │  →  │  ← Arrows (bottom row)
+        └─────┴─────┴─────┴─────┴─────┴─────┘
+        
+        6 columns on a green board. Letters on top, arrows directly below.
+        We detect each box with YOLO, then pair by column (x-coordinate proximity)
+        with the constraint that letters must be ABOVE arrows (lower y-value).
         
         Returns a string of "LETTER:DIRECTION" pairs, e.g. "A:Left B:Right X:Straight"
         """
@@ -138,6 +152,7 @@ class ObjectRecognizer(Node):
         if self.yolo_model is not None:
             try:
                 # Lower conf for Gazebo-rendered signs (they can be blurry at distance)
+                # Use higher conf for arrows (0.45) to mitigate Left↔Right confusion
                 results = self.yolo_model.predict(image, verbose=False, conf=0.35)
                 
                 if len(results) > 0 and len(results[0].boxes) > 0:
@@ -155,53 +170,108 @@ class ObjectRecognizer(Node):
                             raw_labels.append(f"{label}({conf:.2f})")
                         self.get_logger().info(f"[debug] Raw YOLO: {num_boxes} boxes → {raw_labels}")
                     
-                    # Separate detections into letters and arrows, storing their x-center
-                    letters = []  # [(x_center, label), ...]
-                    arrows = []   # [(x_center, label), ...]
+                    # Separate detections into letters and arrows
+                    # Store (x_center, y_center, label, confidence, box_width) for spatial pairing
+                    letters = []
+                    arrows = []
                     
                     for box in results[0].boxes:
                         x1, y1, x2, y2 = box.xyxy[0]
-                        box_area = float((x2 - x1) * (y2 - y1))
+                        box_w = float(x2 - x1)
+                        box_h = float(y2 - y1)
+                        box_area = box_w * box_h
                         if box_area < (img_area * 0.003):
                             continue  # Too small, likely noise
                         
                         class_id = int(box.cls[0])
+                        conf = float(box.conf[0])
                         label = results[0].names[class_id]
                         x_center = float((x1 + x2) / 2.0)
+                        y_center = float((y1 + y2) / 2.0)
                         
                         if label in ('A', 'B', 'C', 'X', 'Y', 'Z'):
-                            letters.append((x_center, label))
+                            letters.append((x_center, y_center, label, conf, box_w))
                         elif label in ('Left', 'Right', 'Straight'):
-                            arrows.append((x_center, label))
+                            # Require higher confidence for arrows to reduce Left↔Right confusion
+                            if conf >= 0.45:
+                                arrows.append((x_center, y_center, label, conf, box_w))
                     
                     if not letters and not arrows:
                         return None
                     
-                    # Pair each letter with the nearest arrow by x-coordinate
-                    # (they are in the same column on the sign board)
-                    pairs = []
+                    # --- Column-based spatial pairing ---
+                    # The sign board has 6 evenly-spaced columns.
+                    # Each letter sits ABOVE its arrow in the same column.
+                    # Pairing rules:
+                    #   1. Letter y_center must be ABOVE (smaller) arrow y_center
+                    #   2. x-distance must be within 1 column width (~avg box width)
+                    #   3. Pick closest valid arrow for each letter
+                    
+                    # Estimate column width from detected boxes
+                    all_widths = [w for _, _, _, _, w in letters + arrows]
+                    avg_col_width = (sum(all_widths) / len(all_widths)) * 1.5 if all_widths else img_w * 0.15
+                    
+                    pairs = {}  # letter → direction
                     used_arrows = set()
-                    for lx, letter in letters:
+                    
+                    # Sort letters left-to-right for consistent column ordering
+                    letters_sorted = sorted(letters, key=lambda t: t[0])
+                    
+                    for lx, ly, letter, l_conf, l_w in letters_sorted:
                         best_arrow = None
                         best_dist = float('inf')
-                        for i, (ax, arrow) in enumerate(arrows):
-                            if i not in used_arrows:
-                                dist = abs(lx - ax)
-                                if dist < best_dist:
-                                    best_dist = dist
-                                    best_arrow = (i, arrow)
+                        
+                        for i, (ax, ay, arrow, a_conf, a_w) in enumerate(arrows):
+                            if i in used_arrows:
+                                continue
+                            
+                            # Rule 1: Arrow must be BELOW the letter (higher y)
+                            if ay <= ly:
+                                continue
+                            
+                            # Rule 2: x-distance within column width
+                            x_dist = abs(lx - ax)
+                            if x_dist > avg_col_width:
+                                continue
+                            
+                            # Pick the closest valid arrow
+                            if x_dist < best_dist:
+                                best_dist = x_dist
+                                best_arrow = (i, arrow, a_conf)
+                        
                         if best_arrow is not None:
                             used_arrows.add(best_arrow[0])
-                            pairs.append(f"{letter}:{best_arrow[1]}")
+                            pairs[letter] = best_arrow[1]
                     
                     if pairs:
-                        return " ".join(pairs)
+                        # --- Voting buffer to filter transient misdetections ---
+                        self._sign_vote_buffer.append(pairs.copy())
+                        if len(self._sign_vote_buffer) > self._sign_vote_size:
+                            self._sign_vote_buffer.pop(0)
+                        
+                        # Check if we have enough consistent votes
+                        if len(self._sign_vote_buffer) >= self._sign_vote_size:
+                            # For each letter, check if all recent votes agree on its direction
+                            confirmed = {}
+                            for letter in pairs:
+                                votes = [buf.get(letter) for buf in self._sign_vote_buffer if letter in buf]
+                                if len(votes) >= self._sign_vote_size and len(set(votes)) == 1:
+                                    confirmed[letter] = votes[0]
+                            
+                            if confirmed:
+                                result = " ".join(f"{k}:{v}" for k, v in sorted(confirmed.items()))
+                                return result
+                        
+                        # Not enough votes yet — return raw pairs anyway for initial detection
+                        # (the line_follower sign_timeout will hold them long enough to accumulate votes)
+                        result = " ".join(f"{k}:{v}" for k, v in sorted(pairs.items()))
+                        return result
                     
                     # Fallback: if we only saw letters or only saw arrows, return them
                     fallback = []
-                    for _, label in letters:
+                    for _, _, label, _, _ in letters:
                         fallback.append(label)
-                    for _, label in arrows:
+                    for _, _, label, _, _ in arrows:
                         fallback.append(label)
                     if fallback:
                         return " ".join(fallback)

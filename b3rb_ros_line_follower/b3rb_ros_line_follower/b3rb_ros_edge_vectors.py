@@ -183,6 +183,11 @@ class EdgeVectorsPublisher(Node):
         upper_black = np.array([180, 255, 40])
         thresh = cv2.inRange(hsv, lower_black, upper_black)
 
+        # Morphological cleanup: remove noise and fill small gaps in lane lines
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel, iterations=2)
+        thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel, iterations=1)
+
         # 3. Inverse Perspective Mapping (Birds-Eye View)
         # Define a trapezoid on the camera image pointing down the road
         src_pts = np.float32([

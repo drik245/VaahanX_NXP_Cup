@@ -125,6 +125,11 @@ class LineFollower(Node):
         self.has_patient = False
         self.sign_directions = {}  # Maps letter→direction from spatially-paired sign detection
 
+        # Server retry logic
+        self._last_server_msg = None
+        self._server_retry_count = 0
+        self._max_server_retries = 5
+
         # Log throttle counter (for periodic debug prints)
         self._log_counter = 0
 
@@ -145,6 +150,24 @@ class LineFollower(Node):
             self.pause_timeout -= 1
             self.target_speed = 0.0
             self.target_turn = 0.0
+
+            if self._last_server_msg:
+                # Print waiting status every 5 seconds so terminal shows we're alive
+                if self.pause_timeout % 50 == 0:
+                    self.get_logger().info(
+                        f"⏳ Waiting for server response... "
+                        f"(sent: '{self._last_server_msg}', retries: {self._server_retry_count})"
+                    )
+
+                # Retry sending to server every 15 seconds
+                if self.pause_timeout == 0:
+                    self._server_retry_count += 1
+                    self.get_logger().warn(
+                        f"🔄 Server retry #{self._server_retry_count}: re-sending '{self._last_server_msg}'"
+                    )
+                    self.send_server_update(self._last_server_msg)
+                    # Reset timeout — keep waiting, NEVER auto-resume
+                    self.pause_timeout = 150
 
         msg = Joy()
         msg.buttons = [1, 0, 0, 0, 0, 0, 0, 1]  # Manual override button configuration
@@ -185,14 +208,6 @@ class LineFollower(Node):
             left_x = message.vector_1[1].x
             right_x = message.vector_2[1].x
 
-            # Calculate heading error (average angle)
-            # -dy is used because y=0 is at the top (forward in real world)
-            dx1 = message.vector_1[0].x - message.vector_1[1].x
-            dy1 = message.vector_1[0].y - message.vector_1[1].y
-            dx2 = message.vector_2[0].x - message.vector_2[1].x
-            dy2 = message.vector_2[0].y - message.vector_2[1].y
-            
-            angle1 = math.atan2(dx1, -dy1)
             # Calculate heading error (average angle)
             # -dy is used because y=0 is at the top (forward in real world)
             dx1 = message.vector_1[0].x - message.vector_1[1].x
@@ -274,26 +289,35 @@ class LineFollower(Node):
         elif self.current_destination == "HOSPITAL_3": target_building_letter = 'Z'
         
         # Look up our target letter's direction from the spatially-paired sign detection
+        # DECISIVE override: at intersections, lane following gives garbage because
+        # lines disappear. Replace steer entirely instead of adding to it.
         if target_building_letter and hasattr(self, 'sign_directions') and self.sign_timeout > 0:
             direction = self.sign_directions.get(target_building_letter)
             if direction == 'Left':
-                self.target_turn = float(max(min(self.target_turn + 0.65, TURN_MAX), TURN_MIN))
+                self.target_turn = 0.70   # Hard left — full override
+                self.target_speed = 0.12  # Slow for turn
             elif direction == 'Right':
-                self.target_turn = float(max(min(self.target_turn - 0.65, TURN_MAX), TURN_MIN))
-            # 'Straight' → no steering override, just follow the lane
+                self.target_turn = -0.70  # Hard right — full override
+                self.target_speed = 0.12
+            # 'Straight' → keep lane following steer as-is
         
         # Legacy fallback: unpaired letter + arrow (old format)
         elif self.active_sign in ('Left', 'Right', 'Straight') and self.last_seen_letter == target_building_letter:
             if self.active_sign == 'Left':
-                self.target_turn = float(max(min(self.target_turn + 0.65, TURN_MAX), TURN_MIN))
+                self.target_turn = 0.70
+                self.target_speed = 0.12
             elif self.active_sign == 'Right':
-                self.target_turn = float(max(min(self.target_turn - 0.65, TURN_MAX), TURN_MIN))
+                self.target_turn = -0.70
+                self.target_speed = 0.12
 
         # Dynamic Speed Scaling: fast straightaway speed (0.34), but quick braking down to 0.10 on tight hairpins
-        base_speed = 0.34
-        min_speed = 0.10
-        speed_penalty = abs(self.target_turn) * 0.85
-        self.target_speed = float(max(base_speed - speed_penalty, min_speed))
+        # Only apply if not already overridden by sign turn
+        if not (target_building_letter and hasattr(self, 'sign_directions') and self.sign_timeout > 0 and 
+                self.sign_directions.get(target_building_letter) in ('Left', 'Right')):
+            base_speed = 0.34
+            min_speed = 0.10
+            speed_penalty = abs(self.target_turn) * 0.85
+            self.target_speed = float(max(base_speed - speed_penalty, min_speed))
 
         # --- Slow down near buildings so camera can scan QR codes ---
         if self.building_nearby:
@@ -483,19 +507,31 @@ class LineFollower(Node):
                 # Instantly send matching ack=1 packet to confirm receipt of new mission target
                 self.send_server_ack(message.uid)
                 if message.msg != "":
+                    # Handle INVALID response (sent message outside building zone)
+                    if "INVALID" in message.msg:
+                        self.get_logger().warn(f"⚠️ Server rejected our message: {message.msg}. Re-approach building.")
+                        self.last_qr_sent = None  # Allow re-scanning
+                        self.pause_timeout = 0    # Resume driving to re-approach
+                        self._last_server_msg = None
+                        self._server_retry_count = 0
+                        return
+
+                    # Valid response — clear retry state
+                    self._last_server_msg = None
+                    self._server_retry_count = 0
                     # Reset last_qr_sent so the buggy can re-detect locations in future rounds
                     self.last_qr_sent = None
                     if "HOSPITAL" in message.msg:
                         self.current_destination = message.msg.strip()
                         self.target_patient = None
-                        self.get_logger().info(f"New Target Hospital confirmed: {self.current_destination}")
+                        self.get_logger().info(f"🏥 New Target Hospital confirmed: {self.current_destination}")
                     elif "PATIENT" in message.msg:
                         self.target_patient = message.msg.strip()
                         self.current_destination = None
-                        self.get_logger().info(f"New Target Patient confirmed: {self.target_patient}")
+                        self.get_logger().info(f"🚑 New Target Patient confirmed: {self.target_patient}")
                     elif "PARK" in message.msg:
                         self.mission_completed = True
-                        self.get_logger().info("Mission complete! Proceeding to parking area.")
+                        self.get_logger().info("🅿️ Mission complete! Proceeding to parking area.")
                     # Release pause after a brief 1-second hold so buggy proceeds to destination
                     self.pause_timeout = min(self.pause_timeout, 10)
 
@@ -555,11 +591,14 @@ class LineFollower(Node):
             if not self.has_patient:
                 if self.target_patient is None or self.target_patient == location:
                     self.get_logger().info(f"✅ Found target patient! Stopping & sending '{location}' to server.")
+                    self._last_server_msg = location
+                    self._server_retry_count = 0
                     self.send_server_update(location)
                     self.last_qr_sent = location
                     self.has_patient = True
-                    # Stop buggy indefinitely while awaiting hospital assignment from server
-                    self.pause_timeout = 999999
+                    # Stop buggy for up to 15 seconds while awaiting hospital assignment
+                    # (retry logic in publish_drive_commands will re-send if no response)
+                    self.pause_timeout = 150
                 else:
                     self.get_logger().info(f"Saw {location}, but target is {self.target_patient}. Skipping.")
 
@@ -568,12 +607,14 @@ class LineFollower(Node):
             # ONLY stop and send if it matches our assigned hospital destination
             if self.current_destination is not None and self.current_destination == location:
                 self.get_logger().info(f"✅ Reached assigned hospital! Stopping & sending '{location}' to server.")
+                self._last_server_msg = location
+                self._server_retry_count = 0
                 self.send_server_update(location)
                 self.last_qr_sent = location
                 self.has_patient = False
                 self.current_destination = None
-                # Stop buggy indefinitely while awaiting next patient assignment or PARKED instruction
-                self.pause_timeout = 999999
+                # Stop buggy for up to 15 seconds while awaiting next assignment
+                self.pause_timeout = 150
             else:
                 self.get_logger().info(f"Saw {location}, but assigned destination is {self.current_destination}. Skipping.")
 
