@@ -244,10 +244,12 @@ class LineFollower(Node):
                     # Gap is between the near-right and far-right poles
                     target_x = (right_poles[0][0] + right_poles[1][0]) / 2.0
                     target_y = (right_poles[0][1] + right_poles[1][1]) / 2.0
-                elif self.memorized_turn_direction == 'Straight' and len(left_poles) >= 1 and len(right_poles) >= 1:
-                    # Gap is between the near-left and near-right poles
-                    target_x = (left_poles[0][0] + right_poles[0][0]) / 2.0
-                    target_y = (left_poles[0][1] + right_poles[0][1]) / 2.0
+                elif self.memorized_turn_direction == 'Straight':
+                    # For Straight: just drive dead ahead.
+                    # Averaging left/right pole y-coords cancels out to ~0 which gives
+                    # garbage atan2 results. Instead, target a fixed point directly forward.
+                    target_x = 1.5  # 1.5m straight ahead
+                    target_y = 0.0  # no lateral offset
                 
                 if target_x is not None and target_y is not None:
                     # Steer towards waypoint (use 1.5 gain to make it turn more aggressively)
@@ -315,7 +317,11 @@ class LineFollower(Node):
 
             # Deadzone: if error is small, don't correct at all
             DEADZONE = 0.02
-            if abs(cte) > DEADZONE or abs(heading_error) > 0.05:
+            if abs(heading_error) > 0.785:
+                # If curve is > 45 degrees, apply maximum possible steering
+                turn = -1.0 if heading_error > 0 else 1.0
+                self.prev_error = cte
+            elif abs(cte) > DEADZONE or abs(heading_error) > 0.05:
                 # Aggressive PD gains for tight hairpins and S-curves
                 K_cte = 0.90
                 K_he = 1.20  # Boosted HE gain to fully utilize the Sliding Window curve angles
@@ -350,9 +356,13 @@ class LineFollower(Node):
             cte = raw_cte - (heading_error * 0.50)
             
             # Very strong steering correction when only one line is visible in sharp corners
-            K_cte = 1.20
-            K_he = 0.80
-            turn = -K_cte * cte - K_he * heading_error
+            if abs(heading_error) > 0.785:
+                # If curve is > 45 degrees, apply maximum possible steering
+                turn = -1.0 if heading_error > 0 else 1.0
+            else:
+                K_cte = 1.20
+                K_he = 0.80
+                turn = -K_cte * cte - K_he * heading_error
             self.prev_error = cte
 
         # Clamp turn angle
@@ -657,7 +667,8 @@ class LineFollower(Node):
                     self._building_penetration_ticks = getattr(self, '_building_penetration_ticks', 0) + 1
                     
                 # Process QR only after penetrating ~0.5m (33 ticks at ~0.15m/s)
-                if getattr(self, '_building_penetration_ticks', 0) == 33:
+                # Use >= so we don't miss it if a tick was skipped (e.g. during a pause)
+                if getattr(self, '_building_penetration_ticks', 0) >= 33:
                     self._process_pending_qr()
             elif self._zone_debounce == 0:
                 self.building_nearby = False
@@ -768,7 +779,7 @@ class LineFollower(Node):
         location = self.pending_qr_location
         if not location:
             return
-            
+
         # 1. Ignore decoy / fake hospitals completely!
         if "FAKE" in location:
             self.get_logger().info(f"Ignoring decoy building: {location}")
@@ -809,6 +820,7 @@ class LineFollower(Node):
             else:
                 self.get_logger().info(f"Saw {location}, but assigned destination is {self.current_destination}. Skipping.")
                 self.pending_qr_location = None
+
 
     def sign_board_callback(self, message):
         """Receives traffic sign boards and triggers steering override.

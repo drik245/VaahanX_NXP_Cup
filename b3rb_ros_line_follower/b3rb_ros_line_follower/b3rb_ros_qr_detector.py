@@ -69,26 +69,49 @@ class QRDetector(Node):
         """
         Detect and decode QR code in the image using multi-pass preprocessing.
         """
+        img_h, img_w = image.shape[:2]
+
         # --- Method 1: Using Pyzbar (if installed, super fast & robust) ---
         if pyzbar is not None:
             try:
+                # Pass 1a: Full image
                 decoded_objects = pyzbar.decode(image)
                 for obj in decoded_objects:
                     data = obj.data.decode('utf-8')
                     if data:
                         return data
+
+                # Pass 1b: Center crop x3 upscale (catches small/distant QR codes)
+                cy, cx = img_h // 2, img_w // 2
+                crop = image[cy - img_h//4: cy + img_h//4, cx - img_w//4: cx + img_w//4]
+                zoomed = cv2.resize(crop, (img_w, img_h), interpolation=cv2.INTER_CUBIC)
+                decoded_objects = pyzbar.decode(zoomed)
+                for obj in decoded_objects:
+                    data = obj.data.decode('utf-8')
+                    if data:
+                        return data
+
+                # Pass 1c: Grayscale
+                gray_pyz = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                decoded_objects = pyzbar.decode(gray_pyz)
+                for obj in decoded_objects:
+                    data = obj.data.decode('utf-8')
+                    if data:
+                        return data
+
             except Exception:
                 pass
 
         # --- Method 2: OpenCV Built-in QR Detector with Multi-Pass ---
         try:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
             # Pass A: Raw BGR
             data, bbox, _ = self.detector.detectAndDecode(image)
             if bbox is not None and data != "":
                 return data
 
-            # Pass B: Grayscale (removes color noise, 5x faster)
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            # Pass B: Grayscale
             data, bbox, _ = self.detector.detectAndDecode(gray)
             if bbox is not None and data != "":
                 return data
@@ -98,10 +121,40 @@ class QRDetector(Node):
             data, bbox, _ = self.detector.detectAndDecode(equalized)
             if bbox is not None and data != "":
                 return data
+
+            # Pass D: Center crop + 3x upscale (small QR codes at a distance)
+            cy, cx = img_h // 2, img_w // 2
+            crop = gray[cy - img_h//4: cy + img_h//4, cx - img_w//4: cx + img_w//4]
+            zoomed = cv2.resize(crop, (img_w, img_h), interpolation=cv2.INTER_CUBIC)
+            data, bbox, _ = self.detector.detectAndDecode(zoomed)
+            if bbox is not None and data != "":
+                return data
+
+            # Pass E: Sharpened image (helps with slightly blurry/motion frames)
+            kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]])
+            sharpened = cv2.filter2D(gray, -1, kernel)
+            data, bbox, _ = self.detector.detectAndDecode(sharpened)
+            if bbox is not None and data != "":
+                return data
+
+            # Pass F: Adaptive thresholding (handles uneven lighting)
+            adaptive = cv2.adaptiveThreshold(
+                gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
+            data, bbox, _ = self.detector.detectAndDecode(adaptive)
+            if bbox is not None and data != "":
+                return data
+
+            # Pass G: Inverted (some QR codes render as white-on-dark in Gazebo)
+            inverted = cv2.bitwise_not(gray)
+            data, bbox, _ = self.detector.detectAndDecode(inverted)
+            if bbox is not None and data != "":
+                return data
+
         except Exception as e:
             self.get_logger().debug(f"OpenCV QR Detection failed: {e}")
 
         return None
+
 
 def main(args=None):
     rclpy.init(args=args)

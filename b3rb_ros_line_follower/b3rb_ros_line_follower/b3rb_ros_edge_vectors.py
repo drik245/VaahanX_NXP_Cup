@@ -110,9 +110,11 @@ class EdgeVectorsPublisher(Node):
 
         # Sliding Window Hyperparameters
         nwindows = 12
-        margin = 70
+        margin = 120
         minpix = 5
         window_height = img_h // nwindows
+        # Don't search above the top 40% of the image — noisy/far-away detections
+        max_search_y = int(img_h * 0.40)
 
         # Identify x and y positions of all nonzero pixels in the image
         nonzero = thresh.nonzero()
@@ -127,6 +129,9 @@ class EdgeVectorsPublisher(Node):
             win_y_low = img_h - (window + 1) * window_height
             win_y_high = img_h - window * window_height
             win_y_mid = (win_y_low + win_y_high) // 2
+            
+            if win_y_low < max_search_y:
+                break
             
             # --- LEFT WINDOW ---
             if leftx_current > 0:
@@ -193,7 +198,7 @@ class EdgeVectorsPublisher(Node):
                 
                 if is_left:
                     if self.last_left_slope is not None:
-                        if abs(current_slope - self.last_left_slope) > 3.0:
+                        if abs(current_slope - self.last_left_slope) > 10.0:
                             self.left_reject_count += 1
                             if self.left_reject_count < 5:
                                 continue  # Reject as temporary noise
@@ -201,7 +206,7 @@ class EdgeVectorsPublisher(Node):
                     self.last_left_slope = current_slope
                 else:
                     if self.last_right_slope is not None:
-                        if abs(current_slope - self.last_right_slope) > 3.0:
+                        if abs(current_slope - self.last_right_slope) > 10.0:
                             self.right_reject_count += 1
                             if self.right_reject_count < 5:
                                 continue
