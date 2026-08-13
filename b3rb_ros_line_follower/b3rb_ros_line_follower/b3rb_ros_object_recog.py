@@ -14,7 +14,8 @@
 
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import CompressedImage
+from sensor_msgs.msg import CompressedImage, Image
+from cv_bridge import CvBridge
 from std_msgs.msg import String
 import cv2
 import numpy as np
@@ -42,9 +43,10 @@ class ObjectRecognizer(Node):
         super().__init__('object_recognizer')
 
         # Subscription for camera images.
+        self.bridge = CvBridge()
         self.subscription_camera = self.create_subscription(
-            CompressedImage,
-            '/camera/image_raw/compressed',
+            Image,
+            '/camera/image_raw',
             self.camera_image_callback,
             10)
 
@@ -58,14 +60,11 @@ class ObjectRecognizer(Node):
         self.keras_model = None
 
         dir_path = os.path.dirname(os.path.abspath(__file__))
-        src_path = os.path.expanduser('~/cognipilot/cranium/src/b3rb_ros_line_follower/b3rb_ros_line_follower/b3rb_ros_line_follower/best.pt')
-        dl_path = os.path.expanduser('~/Downloads/best.pt')
         
-        # 1. Try loading trained YOLOv8 model (best.pt or best.onnx)
+        # 1. Try loading trained YOLOv8 model
         yolo_candidates = [
+            os.path.join(dir_path, 'signboard_yolov8n_best.pt'),
             os.path.join(dir_path, 'best.pt'),
-            src_path,
-            dl_path,
             os.path.join(dir_path, 'best.onnx')
         ]
         
@@ -111,9 +110,12 @@ class ObjectRecognizer(Node):
         if self._frame_count % 3 != 0:
             return
         
-        # Convert compressed image message to OpenCV format
-        np_arr = np.frombuffer(message.data, np.uint8)
-        image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        # Convert raw image message to OpenCV format
+        try:
+            image = self.bridge.imgmsg_to_cv2(message, desired_encoding='bgr8')
+        except Exception as e:
+            self.get_logger().error(f"CV Bridge error: {e}")
+            return
 
         if image is None:
             if self._frame_count % 50 == 0:
@@ -151,9 +153,8 @@ class ObjectRecognizer(Node):
         # --- Method 1: YOLOv8 Real-Time Inference ---
         if self.yolo_model is not None:
             try:
-                # Lower conf for Gazebo-rendered signs (they can be blurry at distance)
-                # Use higher conf for arrows (0.45) to mitigate Left↔Right confusion
-                results = self.yolo_model.predict(image, verbose=False, conf=0.35)
+                # High confidence for the highly-trained model
+                results = self.yolo_model.predict(image, verbose=False, conf=0.60, imgsz=640)
                 
                 if len(results) > 0 and len(results[0].boxes) > 0:
                     num_boxes = len(results[0].boxes)
@@ -180,7 +181,7 @@ class ObjectRecognizer(Node):
                         box_w = float(x2 - x1)
                         box_h = float(y2 - y1)
                         box_area = box_w * box_h
-                        if box_area < (img_area * 0.003):
+                        if box_area < (img_area * 0.001):  # lowered from 0.003
                             continue  # Too small, likely noise
                         
                         class_id = int(box.cls[0])
@@ -192,8 +193,7 @@ class ObjectRecognizer(Node):
                         if label in ('A', 'B', 'C', 'X', 'Y', 'Z'):
                             letters.append((x_center, y_center, label, conf, box_w))
                         elif label in ('Left', 'Right', 'Straight'):
-                            # Require higher confidence for arrows to reduce Left↔Right confusion
-                            if conf >= 0.45:
+                            if conf >= 0.60:  # Matches the base threshold
                                 arrows.append((x_center, y_center, label, conf, box_w))
                     
                     if not letters and not arrows:

@@ -105,6 +105,8 @@ class LineFollower(Node):
         self.target_speed = 0.15
         self.target_turn = 0.0
         self.prev_error = 0.0
+        self.last_good_turn = 0.0
+        self.frames_since_detection = 0
 
         # State variables (You can add your own state flags / state machines here)
         self.obstacle_in_front = False
@@ -124,6 +126,18 @@ class LineFollower(Node):
         self.pause_timeout = 0
         self.has_patient = False
         self.sign_directions = {}  # Maps letter→direction from spatially-paired sign detection
+        
+        # QR Code pending state (scanned but waiting for building zone)
+        self.pending_qr_location = None
+
+        # --- Intersection Turn State Machine ---
+        # Simply memorize the direction, and ANY TIME we lose lines (vector_count=0),
+        # we turn in that direction until the memory expires (25 seconds).
+        self.memorized_turn_direction = None   # 'Left', 'Right', 'Straight', or None
+        self.memorized_sign_age = 0            # How many ticks since we memorized the sign
+        
+        # Tunable thresholds
+        self.MEMORIZE_MIN_AGE = 15             # Must drive 1.5s after seeing sign before trigger can fire
 
         # Server retry logic
         self._last_server_msg = None
@@ -144,7 +158,14 @@ class LineFollower(Node):
             self.sign_timeout -= 1
         else:
             self.active_sign = None
-            self.sign_directions = {}  # Clear paired sign data too
+            # NOTE: Do NOT clear sign_directions here!
+            # The buggy may see the sign board BEFORE the server assigns a destination.
+            # We keep sign_directions alive so memorization works after server responds.
+            # sign_directions are only cleared when a new sign board is detected.
+
+        # Keep track of how long ago we saw the sign (for MIN_AGE debounce)
+        if self.memorized_turn_direction is not None:
+            self.memorized_sign_age += 1
 
         if self.pause_timeout > 0:
             self.pause_timeout -= 1
@@ -200,13 +221,72 @@ class LineFollower(Node):
         speed = 0.18
 
         if message.vector_count == 0:
-            # No lines visible — slow down, but keep the last steering correction
-            self.target_speed = 0.10
+            self.frames_since_detection += 1
+
+            # --- LIDAR-BASED INTERSECTION NAVIGATION ---
+            # As long as we have a memorized sign (and we're not right in front of it),
+            # ANY TIME we lose lines, we turn using the intersection poles as waypoints!
+            if self.memorized_turn_direction is not None and self.memorized_sign_age >= self.MEMORIZE_MIN_AGE:
+                poles = getattr(self, 'intersection_poles', [])
+                
+                # Filter poles to those in front of the buggy's rear axle (x > -0.5)
+                # and sort by distance
+                left_poles = sorted([p for p in poles if p[1] > 0 and p[0] > -0.5], key=lambda p: math.hypot(p[0], p[1]))
+                right_poles = sorted([p for p in poles if p[1] < 0 and p[0] > -0.5], key=lambda p: math.hypot(p[0], p[1]))
+                
+                target_x, target_y = None, None
+                
+                if self.memorized_turn_direction == 'Left' and len(left_poles) >= 2:
+                    # Gap is between the near-left and far-left poles
+                    target_x = (left_poles[0][0] + left_poles[1][0]) / 2.0
+                    target_y = (left_poles[0][1] + left_poles[1][1]) / 2.0
+                elif self.memorized_turn_direction == 'Right' and len(right_poles) >= 2:
+                    # Gap is between the near-right and far-right poles
+                    target_x = (right_poles[0][0] + right_poles[1][0]) / 2.0
+                    target_y = (right_poles[0][1] + right_poles[1][1]) / 2.0
+                elif self.memorized_turn_direction == 'Straight' and len(left_poles) >= 1 and len(right_poles) >= 1:
+                    # Gap is between the near-left and near-right poles
+                    target_x = (left_poles[0][0] + right_poles[0][0]) / 2.0
+                    target_y = (left_poles[0][1] + right_poles[0][1]) / 2.0
+                
+                if target_x is not None and target_y is not None:
+                    # Steer towards waypoint (use 1.5 gain to make it turn more aggressively)
+                    angle_to_waypoint = math.atan2(target_y, target_x)
+                    self.target_turn = max(-1.0, min(1.0, angle_to_waypoint * 1.5))
+                    self.target_speed = 0.14
+                    
+                    # Log periodically
+                    ticks = getattr(self, 'intersection_turn_ticks', 0)
+                    if ticks % 10 == 0:
+                        self.get_logger().info(f"Steering {self.memorized_turn_direction} via LIDAR gap! Waypoint: ({target_x:.2f}, {target_y:.2f})")
+                    self.intersection_turn_ticks = ticks + 1
+                else:
+                    # Fallback to blind turn if poles are obscured or not detected
+                    if self.memorized_turn_direction == 'Left':
+                        self.target_turn = 0.70
+                    elif self.memorized_turn_direction == 'Right':
+                        self.target_turn = -0.70
+                    else:  # Straight
+                        self.target_turn = 0.0
+                    self.target_speed = 0.14
+                
+                # We do NOT clear the memory here. It will expire naturally after 10 seconds.
+                # This ensures the buggy keeps turning every time it loses lines in this intersection.
+                return
+
+            # Normal no-line behavior: coast using last good turn with decay
+            decay = max(0.0, 1.0 - self.frames_since_detection * 0.05)
+            self.target_turn = float(self.last_good_turn * decay)
+            self.target_speed = 0.12
             return
+
+        # We have at least 1 line, reset the detection counter
+        self.frames_since_detection = 0
 
         if message.vector_count >= 2:
             left_x = message.vector_1[1].x
             right_x = message.vector_2[1].x
+
 
             # Calculate heading error (average angle)
             # -dy is used because y=0 is at the top (forward in real world)
@@ -277,8 +357,9 @@ class LineFollower(Node):
 
         # Clamp turn angle
         self.target_turn = float(max(min(turn, TURN_MAX), TURN_MIN))
+        self.last_good_turn = self.target_turn
         
-        # --- Sign Board Steering Overrides ---
+        # --- Sign Board: MEMORIZE direction (don't turn yet!) ---
         # Determine which building letter we need to follow
         target_building_letter = None
         if self.target_patient == "PATIENT_1": target_building_letter = 'A'
@@ -288,36 +369,33 @@ class LineFollower(Node):
         elif self.current_destination == "HOSPITAL_2": target_building_letter = 'Y'
         elif self.current_destination == "HOSPITAL_3": target_building_letter = 'Z'
         
-        # Look up our target letter's direction from the spatially-paired sign detection
-        # DECISIVE override: at intersections, lane following gives garbage because
-        # lines disappear. Replace steer entirely instead of adding to it.
-        if target_building_letter and hasattr(self, 'sign_directions') and self.sign_timeout > 0:
+        # When we see a sign, MEMORIZE the direction but keep lane-following.
+        # The actual turn will happen ANY TIME frames_since_detection > 0
+        if target_building_letter and self.sign_timeout > 0:
             direction = self.sign_directions.get(target_building_letter)
-            if direction == 'Left':
-                self.target_turn = 0.70   # Hard left — full override
-                self.target_speed = 0.12  # Slow for turn
-            elif direction == 'Right':
-                self.target_turn = -0.70  # Hard right — full override
-                self.target_speed = 0.12
-            # 'Straight' → keep lane following steer as-is
-        
-        # Legacy fallback: unpaired letter + arrow (old format)
-        elif self.active_sign in ('Left', 'Right', 'Straight') and self.last_seen_letter == target_building_letter:
-            if self.active_sign == 'Left':
-                self.target_turn = 0.70
-                self.target_speed = 0.12
-            elif self.active_sign == 'Right':
-                self.target_turn = -0.70
-                self.target_speed = 0.12
+            if direction in ('Left', 'Right', 'Straight'):
+                if self.memorized_turn_direction != direction:
+                    # New direction — reset age so MIN_AGE delay restarts
+                    self.memorized_turn_direction = direction
+                    self.memorized_sign_age = 0
+                    self.get_logger().info(
+                        f"📋 MEMORIZED sign: {target_building_letter}→{direction}. Will turn at intersection.")
+                # If same direction, do NOT reset age — let it keep counting up to MIN_AGE!
+            
+            # Legacy fallback: unpaired letter + arrow
+            elif self.active_sign in ('Left', 'Right', 'Straight') and self.last_seen_letter == target_building_letter:
+                self.memorized_turn_direction = self.active_sign
+                self.memorized_sign_age = 0
+                self.get_logger().info(
+                    f"📋 MEMORIZED sign (legacy): {target_building_letter}→{self.active_sign}. Will turn at intersection.")
 
         # Dynamic Speed Scaling: fast straightaway speed (0.34), but quick braking down to 0.10 on tight hairpins
         # Only apply if not already overridden by sign turn
-        if not (target_building_letter and hasattr(self, 'sign_directions') and self.sign_timeout > 0 and 
-                self.sign_directions.get(target_building_letter) in ('Left', 'Right')):
-            base_speed = 0.34
-            min_speed = 0.10
-            speed_penalty = abs(self.target_turn) * 0.85
-            self.target_speed = float(max(base_speed - speed_penalty, min_speed))
+        # Dynamic speed (not overridden during intersection turns — those are handled above)
+        base_speed = 0.34
+        min_speed = 0.10
+        speed_penalty = abs(self.target_turn) * 0.85
+        self.target_speed = float(max(base_speed - speed_penalty, min_speed))
 
         # --- Slow down near buildings so camera can scan QR codes ---
         if self.building_nearby:
@@ -332,17 +410,35 @@ class LineFollower(Node):
             self.target_speed = 0.0
 
         # --- LIDAR Obstacle Avoidance (Highest Priority — OVERRIDES lane steer) ---
-        if getattr(self, 'emergency_stop', False):
-            # Critically close! Reverse and steer outward to escape
-            self.target_speed = -0.15
-            # Reversing left means steering right (-0.5), we use the opposite of our evasion turn
-            evasion = getattr(self, 'evasion_turn', 0.60)
-            self.target_turn = 0.5 if evasion < 0 else -0.5
-        elif getattr(self, 'obstacle_in_front', False):
-            # Use dynamic evasion turn based on which lane line is longer
-            evasion = getattr(self, 'evasion_turn', 0.60)
-            self.target_speed = 0.10
-            self.target_turn = float(evasion)
+        # In building zones with lane lines visible, only suppress FTG if the closest
+        # obstacle is at the SIDE of the cone (building wall). If it's DEAD AHEAD
+        # (within ±25° of center), it's a real obstacle — let FTG fire!
+        lane_visible = message.vector_count > 0
+        obstacle_is_centered = getattr(self, '_obstacle_is_centered', False)
+        
+        # Suppress FTG in two scenarios:
+        # 1. Building zone + lane visible + wall at side (not a real road obstacle)
+        # 2. Actively performing a LIDAR intersection turn (poles trigger FTG otherwise!)
+        at_intersection = (
+            self.memorized_turn_direction is not None and
+            self.memorized_sign_age >= self.MEMORIZE_MIN_AGE
+        )
+        suppress_ftg = (
+            (self.building_nearby and lane_visible and not obstacle_is_centered) or
+            at_intersection
+        )
+
+        if not suppress_ftg:
+            if getattr(self, 'emergency_stop', False):
+                # Critically close! Reverse and steer outward to escape
+                self.target_speed = -0.15
+                evasion = getattr(self, 'evasion_turn', 0.60)
+                self.target_turn = 0.5 if evasion < 0 else -0.5
+            elif getattr(self, 'obstacle_in_front', False):
+                # Use dynamic evasion turn based on which lane line is longer
+                evasion = getattr(self, 'evasion_turn', 0.60)
+                self.target_speed = 0.10
+                self.target_turn = float(evasion)
 
         # Throttled debug log every ~2 seconds (20 callbacks at ~10Hz)
         self._log_counter += 1
@@ -353,9 +449,61 @@ class LineFollower(Node):
                 f'vectors={message.vector_count} | turn={self.target_turn:.3f} | speed={self.target_speed:.2f} | signs={signs} | {zone} | dest={self.current_destination or self.target_patient}')
 
     def lidar_callback(self, message):
-        """Receives LIDAR range measurements, detects obstacles directly in front, and checks if building is nearby."""
+        """Receives LIDAR scans. Used for obstacle avoidance, building proximity, and pole extraction."""
         num_readings = len(message.ranges)
         if num_readings > 0:
+            
+            # --- 1. Extract and Cluster Marker Poles ---
+            points = []
+            angle_min = message.angle_min
+            angle_inc = message.angle_increment
+            
+            for i, r in enumerate(message.ranges):
+                if 0.1 < r < 4.0 and not math.isinf(r) and not math.isnan(r):
+                    theta = angle_min + i * angle_inc
+                    x = r * math.cos(theta)
+                    y = r * math.sin(theta)
+                    points.append((x, y))
+                    
+            self.intersection_poles = []
+            if points:
+                clusters = []
+                current_cluster = [points[0]]
+                for i in range(1, len(points)):
+                    p1 = points[i-1]
+                    p2 = points[i]
+                    dist = math.hypot(p2[0]-p1[0], p2[1]-p1[1])
+                    if dist < 0.2:  # Points within 20cm belong to same object
+                        current_cluster.append(p2)
+                    else:
+                        clusters.append(current_cluster)
+                        current_cluster = [p2]
+                
+                # Wrap around check for 360 lidar
+                if len(clusters) > 0:
+                    dist_wrap = math.hypot(points[0][0]-points[-1][0], points[0][1]-points[-1][1])
+                    if dist_wrap < 0.2:
+                        clusters[0].extend(current_cluster)
+                    else:
+                        clusters.append(current_cluster)
+                else:
+                    clusters.append(current_cluster)
+                    
+                # Filter for pole-like objects (small width/height < 0.5m)
+                # Accept clusters of size >= 1 (a thin pole may only hit 1-2 rays)
+                for cluster in clusters:
+                    if len(cluster) < 1:
+                        continue  # Ignore empty clusters
+                    xs = [p[0] for p in cluster]
+                    ys = [p[1] for p in cluster]
+                    width = max(xs) - min(xs)
+                    height = max(ys) - min(ys)
+                    if width < 0.5 and height < 0.5:
+                        cx = sum(xs) / len(xs)
+                        cy = sum(ys) / len(ys)
+                        self.intersection_poles.append((cx, cy))
+            
+            # --- 2. Obstacle Avoidance (Follow the Gap) ---
             if not hasattr(self, 'obstacle_timeout'):
                 self.obstacle_timeout = 0
                 
@@ -383,6 +531,13 @@ class LineFollower(Node):
             if valid_dists:
                 min_dist = min(valid_dists)
                 min_idx = proc_ranges.index(min_dist)
+                
+                # Check if the closest obstacle is DEAD AHEAD (center ±25% of the cone)
+                # or at the SIDE (likely a building wall)
+                cone_len = len(proc_ranges)
+                cone_center = cone_len / 2.0
+                center_band = cone_len * 0.25  # ±25% = roughly ±30° out of 120°
+                self._obstacle_is_centered = abs(min_idx - cone_center) < center_band
                 
                 # Normal avoidance threshold is 0.75m
                 if min_dist < 0.75:
@@ -465,26 +620,29 @@ class LineFollower(Node):
             if not valid_dists:
                 self.emergency_stop = False
 
-            # Check side sectors (~90 deg Left and ~270 deg Right) for building proximity
-            # Uses a debounce counter to prevent false triggers from sign board pillars
-            left_sector = message.ranges[int(num_readings * 3/16): int(num_readings * 5/16)]
-            right_sector = message.ranges[int(num_readings * 11/16): int(num_readings * 13/16)]
-            side_valid = [r for r in (list(left_sector) + list(right_sector)) if r > 0.05 and not math.isinf(r) and not math.isnan(r)]
+            # Check side sectors to ensure the object spans BOTH the front and rear of the buggy.
+            # This guarantees it's a long wall (building) and not a pole or small obstacle.
+            left_fwd = message.ranges[int(num_readings * 1/8): int(num_readings * 1/4)]   # 45 to 90 deg
+            left_rear = message.ranges[int(num_readings * 1/4): int(num_readings * 3/8)]  # 90 to 135 deg
+            
+            right_rear = message.ranges[int(num_readings * 5/8): int(num_readings * 3/4)] # 225 to 270 deg
+            right_fwd = message.ranges[int(num_readings * 3/4): int(num_readings * 7/8)]  # 270 to 315 deg
+            
+            # Count valid close hits (< 1.5m) in each sector
+            lf_hits = sum(1 for r in left_fwd if 0.05 < r < 1.5)
+            lr_hits = sum(1 for r in left_rear if 0.05 < r < 1.5)
+            rf_hits = sum(1 for r in right_fwd if 0.05 < r < 1.5)
+            rr_hits = sum(1 for r in right_rear if 0.05 < r < 1.5)
             
             # Initialize debounce counter if not present
             if not hasattr(self, '_zone_debounce'):
                 self._zone_debounce = 0
             
-            # Buildings are big structures — require close range (< 1.5m) AND
-            # multiple consecutive readings in that range (debounce) to filter out
-            # thin sign board pillars that only register for 1-2 frames
-            if side_valid and min(side_valid) < 1.5:
-                # Count how many readings in this scan are close (buildings have MANY close readings)
-                close_count = sum(1 for r in side_valid if r < 1.5)
-                if close_count >= 5:  # At least 5 LIDAR rays hitting nearby = big structure
-                    self._zone_debounce = min(self._zone_debounce + 1, 10)
-                else:
-                    self._zone_debounce = max(self._zone_debounce - 1, 0)
+            # Require hits in BOTH the forward-side AND rear-side sectors (15 hits = solid wall)
+            is_building = (lf_hits >= 15 and lr_hits >= 15) or (rf_hits >= 15 and rr_hits >= 15)
+            
+            if is_building:
+                self._zone_debounce = min(self._zone_debounce + 1, 10)
             else:
                 self._zone_debounce = max(self._zone_debounce - 1, 0)
             
@@ -493,11 +651,21 @@ class LineFollower(Node):
             if self._zone_debounce >= 3:
                 self.building_nearby = True
                 if not prev_building:
-                    self.get_logger().info(f"Entering building zone (side LIDAR: {min(side_valid):.2f}m). Slowing down for QR scan.")
+                    self.get_logger().info("Entering building zone. Driving 0.5m deeper before QR processing.")
+                    self._building_penetration_ticks = 0
+                else:
+                    self._building_penetration_ticks = getattr(self, '_building_penetration_ticks', 0) + 1
+                    
+                # Process QR only after penetrating ~0.5m (33 ticks at ~0.15m/s)
+                if getattr(self, '_building_penetration_ticks', 0) == 33:
+                    self._process_pending_qr()
             elif self._zone_debounce == 0:
                 self.building_nearby = False
                 if prev_building:
                     self.get_logger().info("Exited building zone.")
+                    # Clear pending QR and reset penetration ticks when leaving building zone
+                    self.pending_qr_location = None
+                    self._building_penetration_ticks = 0
 
     def server_communication_callback(self, message):
         """Receives coordination commands from the server and performs required NXP Cup handshake."""
@@ -519,8 +687,14 @@ class LineFollower(Node):
                     # Valid response — clear retry state
                     self._last_server_msg = None
                     self._server_retry_count = 0
+                    
                     # Reset last_qr_sent so the buggy can re-detect locations in future rounds
                     self.last_qr_sent = None
+                    
+                    # Clear intersection memory so old signs don't interfere with the new mission
+                    self.memorized_turn_direction = None
+                    self.memorized_sign_age = 0
+                    
                     if "HOSPITAL" in message.msg:
                         self.current_destination = message.msg.strip()
                         self.target_patient = None
@@ -580,10 +754,25 @@ class LineFollower(Node):
             return  # Already processed this one
 
         self.get_logger().info(f"QR scanned: '{qr_raw}' → location: '{location}'")
+        self.pending_qr_location = location
+        
+        # If we are ALREADY in the building zone when we scan it, process immediately
+        # ONLY if we have already driven 0.5m into the zone. Otherwise, it will trigger automatically when we reach 0.5m.
+        if self.building_nearby and getattr(self, '_building_penetration_ticks', 0) >= 33:
+            self._process_pending_qr()
+        else:
+            self.get_logger().info(f"Stored QR '{location}'. Waiting to drive 0.5m into building zone to stop.")
 
+    def _process_pending_qr(self):
+        """Processes the pending QR code if one exists and we are inside the building zone."""
+        location = self.pending_qr_location
+        if not location:
+            return
+            
         # 1. Ignore decoy / fake hospitals completely!
         if "FAKE" in location:
             self.get_logger().info(f"Ignoring decoy building: {location}")
+            self.pending_qr_location = None
             return
 
         # 2. Patient Building (PATIENT_1, PATIENT_2, PATIENT_3)
@@ -595,12 +784,13 @@ class LineFollower(Node):
                     self._server_retry_count = 0
                     self.send_server_update(location)
                     self.last_qr_sent = location
+                    self.pending_qr_location = None
                     self.has_patient = True
                     # Stop buggy for up to 15 seconds while awaiting hospital assignment
-                    # (retry logic in publish_drive_commands will re-send if no response)
                     self.pause_timeout = 150
                 else:
                     self.get_logger().info(f"Saw {location}, but target is {self.target_patient}. Skipping.")
+                    self.pending_qr_location = None
 
         # 3. Hospital Building (HOSPITAL_1, HOSPITAL_2, HOSPITAL_3)
         elif "HOSPITAL" in location:
@@ -611,12 +801,14 @@ class LineFollower(Node):
                 self._server_retry_count = 0
                 self.send_server_update(location)
                 self.last_qr_sent = location
+                self.pending_qr_location = None
                 self.has_patient = False
                 self.current_destination = None
                 # Stop buggy for up to 15 seconds while awaiting next assignment
                 self.pause_timeout = 150
             else:
                 self.get_logger().info(f"Saw {location}, but assigned destination is {self.current_destination}. Skipping.")
+                self.pending_qr_location = None
 
     def sign_board_callback(self, message):
         """Receives traffic sign boards and triggers steering override.
@@ -632,14 +824,18 @@ class LineFollower(Node):
         self.get_logger().info(f"Sign Board Detection: {raw_msg}")
         
         labels = raw_msg.split()
+        has_paired = any(':' in token for token in labels)
+        
+        # If this is a fresh sighting of a NEW sign board (timeout was 0),
+        # clear old sign_directions so stale data from previous intersections is wiped.
+        if has_paired and self.sign_timeout == 0:
+            self.sign_directions = {}
+        
         for token in labels:
             if ':' in token:
                 # Paired format: "A:Left"
                 letter, direction = token.split(':', 1)
                 if letter in ('A', 'B', 'C', 'X', 'Y', 'Z') and direction in ('Left', 'Right', 'Straight'):
-                    # Store this specific letter→direction mapping
-                    if not hasattr(self, 'sign_directions'):
-                        self.sign_directions = {}
                     self.sign_directions[letter] = direction
                     self.sign_timeout = 40  # Active for ~4 seconds at 10Hz
             else:
@@ -649,6 +845,7 @@ class LineFollower(Node):
                 elif token in ('Left', 'Right', 'Straight'):
                     self.active_sign = token
                     self.sign_timeout = 40
+
 
 def main(args=None):
     rclpy.init(args=args)

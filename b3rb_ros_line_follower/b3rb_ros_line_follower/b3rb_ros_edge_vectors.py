@@ -71,6 +71,12 @@ class EdgeVectorsPublisher(Node):
         self.lower_image_height = 0
         self.upper_image_height = 0
 
+        # Temporal slope tracking
+        self.last_left_slope = None
+        self.last_right_slope = None
+        self.left_reject_count = 0
+        self.right_reject_count = 0
+
     def publish_debug_image(self, publisher, image):
         """Helper function to publish OpenCV debug images to ROS topics."""
         message = CompressedImage()
@@ -94,17 +100,17 @@ class EdgeVectorsPublisher(Node):
         """
         img_h, img_w = thresh.shape[:2]
         
-        # 1. Histogram from bottom third (closest to buggy, most reliable)
-        bottom_third = thresh[img_h * 2 // 3:, :]
+        # 1. Histogram from bottom 2/3rds (closest to buggy, most reliable)
+        bottom_third = thresh[img_h // 3:, :]
         histogram = np.sum(bottom_third, axis=0)
         midpoint = img_w // 2
         
-        leftx_current = np.argmax(histogram[:midpoint]) if np.max(histogram[:midpoint]) > 20 else -1
-        rightx_current = (np.argmax(histogram[midpoint:]) + midpoint) if np.max(histogram[midpoint:]) > 20 else -1
+        leftx_current = np.argmax(histogram[:midpoint]) if np.max(histogram[:midpoint]) > 10 else -1
+        rightx_current = (np.argmax(histogram[midpoint:]) + midpoint) if np.max(histogram[midpoint:]) > 10 else -1
 
         # Sliding Window Hyperparameters
         nwindows = 12
-        margin = 40
+        margin = 70
         minpix = 5
         window_height = img_h // nwindows
 
@@ -120,6 +126,7 @@ class EdgeVectorsPublisher(Node):
         for window in range(nwindows):
             win_y_low = img_h - (window + 1) * window_height
             win_y_high = img_h - window * window_height
+            win_y_mid = (win_y_low + win_y_high) // 2
             
             # --- LEFT WINDOW ---
             if leftx_current > 0:
@@ -133,7 +140,13 @@ class EdgeVectorsPublisher(Node):
                 
                 if len(good_left_inds) > minpix:
                     leftx_current = int(np.mean(nonzerox[good_left_inds]))
-                    left_points.append([leftx_current, (win_y_low + win_y_high) // 2])
+                    left_points.append([leftx_current, win_y_mid])
+                elif len(left_points) >= 3:
+                    # Fix 4: Polynomial Prediction (Lost line, extrapolate from history)
+                    ys = [p[1] for p in left_points]
+                    xs = [p[0] for p in left_points]
+                    poly = np.polyfit(ys, xs, 2)
+                    leftx_current = int(np.polyval(poly, win_y_mid))
 
             # --- RIGHT WINDOW ---
             if rightx_current > 0:
@@ -147,7 +160,13 @@ class EdgeVectorsPublisher(Node):
                 
                 if len(good_right_inds) > minpix:
                     rightx_current = int(np.mean(nonzerox[good_right_inds]))
-                    right_points.append([rightx_current, (win_y_low + win_y_high) // 2])
+                    right_points.append([rightx_current, win_y_mid])
+                elif len(right_points) >= 3:
+                    # Fix 4: Polynomial Prediction (Lost line, extrapolate from history)
+                    ys = [p[1] for p in right_points]
+                    xs = [p[0] for p in right_points]
+                    poly = np.polyfit(ys, xs, 2)
+                    rightx_current = int(np.polyval(poly, win_y_mid))
 
         vectors = []
         rover_x = img_w / 2.0
@@ -156,10 +175,38 @@ class EdgeVectorsPublisher(Node):
         # Dynamic lookahead: use fewer windows if we have fewer valid points
         for points, color in [(left_points, (0, 255, 255)), (right_points, (255, 0, 255))]:
             if len(points) >= 2:
-                # Use up to window 4, but never more than what we have
-                lookahead_idx = min(4, len(points) - 1)
+                # Use the furthest valid point to capture the full line
+                lookahead_idx = len(points) - 1
                 bottom_pt = points[0]
                 top_pt = points[lookahead_idx]
+                
+                # --- SLOPE FILTER (Temporal Continuity) ---
+                dx = float(top_pt[0] - bottom_pt[0])
+                dy = float(top_pt[1] - bottom_pt[1])
+                
+                if dy == 0:
+                    current_slope = 999.0
+                else:
+                    current_slope = dx / dy
+                
+                is_left = (color == (0, 255, 255))
+                
+                if is_left:
+                    if self.last_left_slope is not None:
+                        if abs(current_slope - self.last_left_slope) > 3.0:
+                            self.left_reject_count += 1
+                            if self.left_reject_count < 5:
+                                continue  # Reject as temporary noise
+                        self.left_reject_count = 0
+                    self.last_left_slope = current_slope
+                else:
+                    if self.last_right_slope is not None:
+                        if abs(current_slope - self.last_right_slope) > 3.0:
+                            self.right_reject_count += 1
+                            if self.right_reject_count < 5:
+                                continue
+                        self.right_reject_count = 0
+                    self.last_right_slope = current_slope
                 
                 dist = np.linalg.norm(np.array(bottom_pt) - np.array([rover_x, rover_y]))
                 vectors.append([top_pt, bottom_pt, dist])
@@ -186,7 +233,7 @@ class EdgeVectorsPublisher(Node):
         # Morphological cleanup: remove noise and fill small gaps in lane lines
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
         thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel, iterations=2)
-        thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel, iterations=1)
+
 
         # 3. Inverse Perspective Mapping (Birds-Eye View)
         # Define a trapezoid on the camera image pointing down the road
