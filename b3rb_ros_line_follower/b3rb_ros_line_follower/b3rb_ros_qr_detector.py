@@ -48,6 +48,9 @@ class QRDetector(Node):
         # Persistent OpenCV QR Detector instance
         self.detector = cv2.QRCodeDetector()
 
+        self._last_published_qr = None
+        self._last_qr_publish_time = None
+
         self.get_logger().info("QR Detector Node started. Waiting for images...")
 
     def camera_image_callback(self, message):
@@ -56,14 +59,25 @@ class QRDetector(Node):
         np_arr = np.frombuffer(message.data, np.uint8)
         image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
+        if image is None:
+            self.get_logger().warn('Failed to decode camera image')
+            return
+
         qr_data = self.detect_qr_code(image)
 
-        if qr_data is not None and qr_data.strip() != "":
-            # Publish the decoded QR payload
-            msg = String()
-            msg.data = qr_data.strip()
-            self.publisher_qr.publish(msg)
-            self.get_logger().info(f"Published QR Data: {qr_data}")
+        if qr_data is not None and qr_data.strip() != '':
+            now = self.get_clock().now()
+            time_since_last = float('inf')
+            if self._last_qr_publish_time is not None:
+                time_since_last = (now - self._last_qr_publish_time).nanoseconds / 1e9
+            
+            if qr_data.strip() != self._last_published_qr or time_since_last > 2.0:
+                msg = String()
+                msg.data = qr_data.strip()
+                self.publisher_qr.publish(msg)
+                self.get_logger().info(f'Published QR Data: {qr_data}')
+                self._last_published_qr = qr_data.strip()
+                self._last_qr_publish_time = now
 
     def detect_qr_code(self, image):
         """
@@ -74,9 +88,13 @@ class QRDetector(Node):
         # --- Method 1: Using Pyzbar (if installed, super fast & robust) ---
         if pyzbar is not None:
             try:
+                min_qr_area = (img_h * img_w) * 0.01  # At least 1% of image area
+
                 # Pass 1a: Full image
                 decoded_objects = pyzbar.decode(image)
                 for obj in decoded_objects:
+                    if hasattr(obj, 'rect') and (obj.rect.width * obj.rect.height) < min_qr_area:
+                        continue  # Too small/distant, skip
                     data = obj.data.decode('utf-8')
                     if data:
                         return data
@@ -87,6 +105,8 @@ class QRDetector(Node):
                 zoomed = cv2.resize(crop, (img_w, img_h), interpolation=cv2.INTER_CUBIC)
                 decoded_objects = pyzbar.decode(zoomed)
                 for obj in decoded_objects:
+                    if hasattr(obj, 'rect') and (obj.rect.width * obj.rect.height) < min_qr_area:
+                        continue  # Too small/distant, skip
                     data = obj.data.decode('utf-8')
                     if data:
                         return data
@@ -95,12 +115,14 @@ class QRDetector(Node):
                 gray_pyz = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                 decoded_objects = pyzbar.decode(gray_pyz)
                 for obj in decoded_objects:
+                    if hasattr(obj, 'rect') and (obj.rect.width * obj.rect.height) < min_qr_area:
+                        continue  # Too small/distant, skip
                     data = obj.data.decode('utf-8')
                     if data:
                         return data
 
-            except Exception:
-                pass
+            except Exception as e:
+                self.get_logger().debug(f'pyzbar decode error: {e}')
 
         # --- Method 2: OpenCV Built-in QR Detector with Multi-Pass ---
         try:

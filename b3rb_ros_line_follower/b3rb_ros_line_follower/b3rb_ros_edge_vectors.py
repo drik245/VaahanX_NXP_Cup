@@ -24,14 +24,10 @@ from synapse_msgs.msg import EdgeVectors
 QOS_PROFILE_DEFAULT = 10
 PI = math.pi
 
-RED_COLOR = (0, 0, 255)
-BLUE_COLOR = (255, 0, 0)
 GREEN_COLOR = (0, 255, 0)
 
 # HINT: You can adjust what percentage of the image from the bottom is analyzed.
 # Lower portions are closer to the buggy, while upper portions see further ahead.
-VECTOR_IMAGE_HEIGHT_PERCENTAGE = 0.225
-VECTOR_MAGNITUDE_MINIMUM = 2.25
 
 class EdgeVectorsPublisher(Node):
     """
@@ -68,31 +64,25 @@ class EdgeVectorsPublisher(Node):
 
         self.image_height = 0
         self.image_width = 0
-        self.lower_image_height = 0
-        self.upper_image_height = 0
 
         # Temporal slope tracking
         self.last_left_slope = None
         self.last_right_slope = None
         self.left_reject_count = 0
         self.right_reject_count = 0
+        self._left_empty_count = 0
+        self._right_empty_count = 0
+        self._frame_count = 0
+        self._last_vectors_msg = None
 
     def publish_debug_image(self, publisher, image):
         """Helper function to publish OpenCV debug images to ROS topics."""
         message = CompressedImage()
+        message.header.stamp = self.get_clock().now().to_msg()
         _, encoded_data = cv2.imencode('.jpg', image)
         message.format = "jpeg"
         message.data = encoded_data.tobytes()
         publisher.publish(message)
-
-    def get_vector_angle_in_radians(self, vector):
-        """Calculates the slope angle of a vector in radians."""
-        if ((vector[0][0] - vector[1][0]) == 0):  # Prevent division by zero
-            theta = PI / 2
-        else:
-            slope = (vector[1][1] - vector[0][1]) / (vector[0][0] - vector[1][0])
-            theta = math.atan(slope)
-        return theta
 
     def compute_vectors_from_image(self, image, thresh):
         """
@@ -101,12 +91,12 @@ class EdgeVectorsPublisher(Node):
         img_h, img_w = thresh.shape[:2]
         
         # 1. Histogram from bottom 2/3rds (closest to buggy, most reliable)
-        bottom_third = thresh[img_h // 3:, :]
-        histogram = np.sum(bottom_third, axis=0)
+        bottom_two_thirds = thresh[img_h // 3:, :]
+        histogram = np.sum(bottom_two_thirds, axis=0)
         midpoint = img_w // 2
         
-        leftx_current = np.argmax(histogram[:midpoint]) if np.max(histogram[:midpoint]) > 10 else -1
-        rightx_current = (np.argmax(histogram[midpoint:]) + midpoint) if np.max(histogram[midpoint:]) > 10 else -1
+        leftx_current = np.argmax(histogram[:midpoint]) if np.max(histogram[:midpoint]) > 2000 else -1
+        rightx_current = (np.argmax(histogram[midpoint:]) + midpoint) if np.max(histogram[midpoint:]) > 2000 else -1
 
         # Sliding Window Hyperparameters
         nwindows = 12
@@ -134,7 +124,7 @@ class EdgeVectorsPublisher(Node):
                 break
             
             # --- LEFT WINDOW ---
-            if leftx_current > 0:
+            if leftx_current >= 0:
                 win_xleft_low = max(0, leftx_current - margin)
                 win_xleft_high = min(img_w, leftx_current + margin)
                 
@@ -150,11 +140,19 @@ class EdgeVectorsPublisher(Node):
                     # Fix 4: Polynomial Prediction (Lost line, extrapolate from history)
                     ys = [p[1] for p in left_points]
                     xs = [p[0] for p in left_points]
-                    poly = np.polyfit(ys, xs, 2)
-                    leftx_current = int(np.polyval(poly, win_y_mid))
+                    try:
+                        import warnings
+                        with warnings.catch_warnings():
+                            warnings.simplefilter('error', np.RankWarning)
+                            poly = np.polyfit(ys, xs, 2)
+                            pred_x = int(np.polyval(poly, win_y_mid))
+                            if -margin <= pred_x <= img_w - 1 + margin:
+                                leftx_current = max(0, min(img_w - 1, pred_x))
+                    except (np.RankWarning, Exception):
+                        pass
 
             # --- RIGHT WINDOW ---
-            if rightx_current > 0:
+            if rightx_current >= 0:
                 win_xright_low = max(0, rightx_current - margin)
                 win_xright_high = min(img_w, rightx_current + margin)
                 
@@ -170,16 +168,39 @@ class EdgeVectorsPublisher(Node):
                     # Fix 4: Polynomial Prediction (Lost line, extrapolate from history)
                     ys = [p[1] for p in right_points]
                     xs = [p[0] for p in right_points]
-                    poly = np.polyfit(ys, xs, 2)
-                    rightx_current = int(np.polyval(poly, win_y_mid))
+                    try:
+                        import warnings
+                        with warnings.catch_warnings():
+                            warnings.simplefilter('error', np.RankWarning)
+                            poly = np.polyfit(ys, xs, 2)
+                            pred_x = int(np.polyval(poly, win_y_mid))
+                            if -margin <= pred_x <= img_w - 1 + margin:
+                                rightx_current = max(0, min(img_w - 1, pred_x))
+                    except (np.RankWarning, Exception):
+                        pass
+
+        if leftx_current >= 0 and rightx_current >= 0 and leftx_current >= rightx_current:
+            if len(left_points) < len(right_points):
+                left_points = []
+            else:
+                right_points = []
+
+        left_points.sort(key=lambda p: -p[1])
+        right_points.sort(key=lambda p: -p[1])
 
         vectors = []
         rover_x = img_w / 2.0
         rover_y = float(img_h)
         
         # Dynamic lookahead: use fewer windows if we have fewer valid points
-        for points, color in [(left_points, (0, 255, 255)), (right_points, (255, 0, 255))]:
+        for side_idx, (points, color) in enumerate([(left_points, (0, 255, 255)), (right_points, (255, 0, 255))]):
+            is_left = (side_idx == 0)
             if len(points) >= 2:
+                if is_left:
+                    self._left_empty_count = 0
+                else:
+                    self._right_empty_count = 0
+                    
                 # Use the furthest valid point to capture the full line
                 lookahead_idx = len(points) - 1
                 bottom_pt = points[0]
@@ -194,11 +215,9 @@ class EdgeVectorsPublisher(Node):
                 else:
                     current_slope = dx / dy
                 
-                is_left = (color == (0, 255, 255))
-                
                 if is_left:
                     if self.last_left_slope is not None:
-                        if abs(current_slope - self.last_left_slope) > 10.0:
+                        if abs(current_slope - self.last_left_slope) > 3.0:
                             self.left_reject_count += 1
                             if self.left_reject_count < 5:
                                 continue  # Reject as temporary noise
@@ -206,7 +225,7 @@ class EdgeVectorsPublisher(Node):
                     self.last_left_slope = current_slope
                 else:
                     if self.last_right_slope is not None:
-                        if abs(current_slope - self.last_right_slope) > 10.0:
+                        if abs(current_slope - self.last_right_slope) > 3.0:
                             self.right_reject_count += 1
                             if self.right_reject_count < 5:
                                 continue
@@ -216,6 +235,15 @@ class EdgeVectorsPublisher(Node):
                 dist = np.linalg.norm(np.array(bottom_pt) - np.array([rover_x, rover_y]))
                 vectors.append([top_pt, bottom_pt, dist])
                 cv2.line(image, tuple(bottom_pt), tuple(top_pt), color, 3)
+            else:
+                if is_left:
+                    self._left_empty_count += 1
+                    if self._left_empty_count >= 5:
+                        self.last_left_slope = None
+                else:
+                    self._right_empty_count += 1
+                    if self._right_empty_count >= 5:
+                        self.last_right_slope = None
 
         return vectors, image
 
@@ -259,7 +287,7 @@ class EdgeVectorsPublisher(Node):
         ])
         
         M = cv2.getPerspectiveTransform(src_pts, dst_pts)
-        warped_thresh = cv2.warpPerspective(thresh, M, (w, h), flags=cv2.INTER_LINEAR)
+        warped_thresh = cv2.warpPerspective(thresh, M, (w, h), flags=cv2.INTER_NEAREST)
         
         # Create a color debug image for the warped view
         debug_img = cv2.warpPerspective(image, M, (w, h), flags=cv2.INTER_LINEAR)
@@ -274,6 +302,11 @@ class EdgeVectorsPublisher(Node):
         half_width = self.image_width / 2
         vectors_left = [v for v in vectors if ((v[0][0] + v[1][0]) / 2) < half_width]
         vectors_right = [v for v in vectors if ((v[0][0] + v[1][0]) / 2) >= half_width]
+
+        if vectors_left:
+            vectors_left = [vectors_left[0]]
+        if vectors_right:
+            vectors_right = [vectors_right[0]]
 
         final_vectors = []
         # Select the closest vector from each side (left/right)
@@ -292,9 +325,18 @@ class EdgeVectorsPublisher(Node):
 
     def camera_image_callback(self, message):
         """Processes incoming camera frames and publishes detected EdgeVectors."""
+        self._frame_count += 1
+        if self._frame_count % 2 == 0:
+            if self._last_vectors_msg is not None:
+                self.publisher_edge_vectors.publish(self._last_vectors_msg)
+            return
+
         # Convert compressed image message to OpenCV format
         np_arr = np.frombuffer(message.data, np.uint8)
         image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        if image is None:
+            self.get_logger().warn('Failed to decode camera image')
+            return
 
         vectors = self.process_image_for_edge_vectors(image)
 
@@ -320,6 +362,7 @@ class EdgeVectorsPublisher(Node):
             vectors_message.vector_2[1].y = float(vectors[1][1][1])
             vectors_message.vector_count += 1
 
+        self._last_vectors_msg = vectors_message
         self.publisher_edge_vectors.publish(vectors_message)
 
 def main(args=None):

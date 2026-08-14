@@ -14,8 +14,7 @@
 
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import CompressedImage, Image
-from cv_bridge import CvBridge
+from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
 import cv2
 import numpy as np
@@ -26,13 +25,10 @@ try:
 except ImportError:
     YOLO = None
 
-# HINT: TensorFlow/Keras can be heavy and might not be installed by default.
-# We wrap the import in a try-except block so the node runs even if TensorFlow is missing.
-# Install it using: pip install tensorflow
 try:
-    import tensorflow as tf
+    from scipy.optimize import linear_sum_assignment
 except ImportError:
-    tf = None
+    linear_sum_assignment = None
 
 class ObjectRecognizer(Node):
     """
@@ -43,10 +39,9 @@ class ObjectRecognizer(Node):
         super().__init__('object_recognizer')
 
         # Subscription for camera images.
-        self.bridge = CvBridge()
         self.subscription_camera = self.create_subscription(
-            Image,
-            '/camera/image_raw',
+            CompressedImage,
+            '/camera/image_raw/compressed',
             self.camera_image_callback,
             10)
 
@@ -57,7 +52,6 @@ class ObjectRecognizer(Node):
             10)
 
         self.yolo_model = None
-        self.keras_model = None
 
         dir_path = os.path.dirname(os.path.abspath(__file__))
         
@@ -84,17 +78,8 @@ class ObjectRecognizer(Node):
         else:
             self.get_logger().warn("Ultralytics library not installed (pip install ultralytics).")
 
-        # 2. Fallback to Keras model.h5 if YOLO is not present
-        if self.yolo_model is None and tf is not None:
-            keras_path = os.path.join(dir_path, 'model.h5')
-            if os.path.exists(keras_path):
-                try:
-                    self.keras_model = tf.keras.models.load_model(keras_path)
-                    self.get_logger().info(f"Loaded Keras model from {keras_path}")
-                except Exception as e:
-                    self.get_logger().error(f"Failed to load Keras model: {e}")
-
         self._frame_count = 0
+        self._frames_since_sign = 0
 
         # --- Sign detection voting buffer (mitigates Left↔Right confusion) ---
         self._sign_vote_buffer = []
@@ -106,20 +91,15 @@ class ObjectRecognizer(Node):
         """Processes incoming camera frames to classify traffic signs."""
         self._frame_count += 1
 
-        # Frame skipping: run YOLO every 3rd frame for performance
-        if self._frame_count % 3 != 0:
+        if self._frame_count % 2 != 0:
             return
         
-        # Convert raw image message to OpenCV format
-        try:
-            image = self.bridge.imgmsg_to_cv2(message, desired_encoding='bgr8')
-        except Exception as e:
-            self.get_logger().error(f"CV Bridge error: {e}")
-            return
+        np_arr = np.frombuffer(message.data, np.uint8)
+        image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
         if image is None:
             if self._frame_count % 50 == 0:
-                self.get_logger().warn("Failed to decode camera image!")
+                self.get_logger().warn('Failed to decode camera image!')
             return
 
         # Periodic heartbeat so we know the node is alive
@@ -150,6 +130,10 @@ class ObjectRecognizer(Node):
         
         Returns a string of "LETTER:DIRECTION" pairs, e.g. "A:Left B:Right X:Straight"
         """
+        self._frames_since_sign += 1
+        if self._frames_since_sign > 10:
+            self._sign_vote_buffer = []
+
         # --- Method 1: YOLOv8 Real-Time Inference ---
         if self.yolo_model is not None:
             try:
@@ -157,6 +141,7 @@ class ObjectRecognizer(Node):
                 results = self.yolo_model.predict(image, verbose=False, conf=0.60, imgsz=640)
                 
                 if len(results) > 0 and len(results[0].boxes) > 0:
+                    self._frames_since_sign = 0
                     num_boxes = len(results[0].boxes)
                     img_h, img_w = image.shape[:2]
                     img_area = img_h * img_w
@@ -193,8 +178,7 @@ class ObjectRecognizer(Node):
                         if label in ('A', 'B', 'C', 'X', 'Y', 'Z'):
                             letters.append((x_center, y_center, label, conf, box_w))
                         elif label in ('Left', 'Right', 'Straight'):
-                            if conf >= 0.60:  # Matches the base threshold
-                                arrows.append((x_center, y_center, label, conf, box_w))
+                            arrows.append((x_center, y_center, label, conf, box_w))
                     
                     if not letters and not arrows:
                         return None
@@ -212,36 +196,55 @@ class ObjectRecognizer(Node):
                     avg_col_width = (sum(all_widths) / len(all_widths)) * 1.5 if all_widths else img_w * 0.15
                     
                     pairs = {}  # letter → direction
-                    used_arrows = set()
-                    
-                    # Sort letters left-to-right for consistent column ordering
                     letters_sorted = sorted(letters, key=lambda t: t[0])
                     
-                    for lx, ly, letter, l_conf, l_w in letters_sorted:
-                        best_arrow = None
-                        best_dist = float('inf')
+                    if linear_sum_assignment is not None and arrows:
+                        cost_matrix = []
+                        for lx, ly, letter, l_conf, l_w in letters_sorted:
+                            row = []
+                            for ax, ay, arrow, a_conf, a_w in arrows:
+                                if ay <= ly:
+                                    row.append(float('inf'))
+                                else:
+                                    x_dist = abs(lx - ax)
+                                    if x_dist > avg_col_width:
+                                        row.append(float('inf'))
+                                    else:
+                                        row.append(x_dist)
+                            cost_matrix.append(row)
                         
-                        for i, (ax, ay, arrow, a_conf, a_w) in enumerate(arrows):
-                            if i in used_arrows:
-                                continue
+                        if cost_matrix:
+                            row_ind, col_ind = linear_sum_assignment(cost_matrix)
+                            for r, c in zip(row_ind, col_ind):
+                                if cost_matrix[r][c] < avg_col_width:
+                                    pairs[letters_sorted[r][2]] = arrows[c][2]
+                    else:
+                        used_arrows = set()
+                        for lx, ly, letter, l_conf, l_w in letters_sorted:
+                            best_arrow = None
+                            best_dist = float('inf')
                             
-                            # Rule 1: Arrow must be BELOW the letter (higher y)
-                            if ay <= ly:
-                                continue
+                            for i, (ax, ay, arrow, a_conf, a_w) in enumerate(arrows):
+                                if i in used_arrows:
+                                    continue
+                                
+                                # Rule 1: Arrow must be BELOW the letter (higher y)
+                                if ay <= ly:
+                                    continue
+                                
+                                # Rule 2: x-distance within column width
+                                x_dist = abs(lx - ax)
+                                if x_dist > avg_col_width:
+                                    continue
+                                
+                                # Pick the closest valid arrow
+                                if x_dist < best_dist:
+                                    best_dist = x_dist
+                                    best_arrow = (i, arrow, a_conf)
                             
-                            # Rule 2: x-distance within column width
-                            x_dist = abs(lx - ax)
-                            if x_dist > avg_col_width:
-                                continue
-                            
-                            # Pick the closest valid arrow
-                            if x_dist < best_dist:
-                                best_dist = x_dist
-                                best_arrow = (i, arrow, a_conf)
-                        
-                        if best_arrow is not None:
-                            used_arrows.add(best_arrow[0])
-                            pairs[letter] = best_arrow[1]
+                            if best_arrow is not None:
+                                used_arrows.add(best_arrow[0])
+                                pairs[letter] = best_arrow[1]
                     
                     if pairs:
                         # --- Voting buffer to filter transient misdetections ---
@@ -262,34 +265,14 @@ class ObjectRecognizer(Node):
                                 result = " ".join(f"{k}:{v}" for k, v in sorted(confirmed.items()))
                                 return result
                         
-                        # Not enough votes yet — return raw pairs anyway for initial detection
-                        # (the line_follower sign_timeout will hold them long enough to accumulate votes)
-                        result = " ".join(f"{k}:{v}" for k, v in sorted(pairs.items()))
-                        return result
+                        return None
                     
-                    # Fallback: if we only saw letters or only saw arrows, return them
-                    fallback = []
-                    for _, _, label, _, _ in letters:
-                        fallback.append(label)
-                    for _, _, label, _, _ in arrows:
-                        fallback.append(label)
-                    if fallback:
-                        return " ".join(fallback)
+                    return None
                         
             except Exception as e:
                 self.get_logger().warn(f"YOLO inference error: {e}")
 
-        # --- Method 2: Keras Model Fallback ---
-        if self.keras_model is not None:
-            try:
-                resized_image = cv2.resize(image, (150, 150))
-                image_array = np.expand_dims(resized_image, axis=0) / 255.0
-                predictions = self.keras_model.predict(image_array, verbose=0)
-                class_idx = np.argmax(predictions[0])
-                # Return index as string if class names aren't mapped
-                return f"CLASS_{class_idx}"
-            except Exception as e:
-                self.get_logger().debug(f"Keras inference failed: {e}")
+
 
         return None
 
